@@ -62,6 +62,7 @@ from sklearn.metrics import confusion_matrix, roc_auc_score
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 from torchvision import models, transforms
+from torch.amp import autocast, GradScaler
 
 from datasets import FundusDataset, load_unified_labels
 
@@ -143,16 +144,19 @@ def build_model(dropout: float = 0.0):
     return model
 
 
-def make_loader(df, transform, args, shuffle: bool, seed: int):
+def make_loader(df, transform, args, shuffle: bool, seed: int, num_workers=None):
     generator = torch.Generator()
     generator.manual_seed(seed)
+    workers = args.num_workers if num_workers is None else num_workers
     return DataLoader(
         FundusDataset(df, transform=transform),
         batch_size=args.batch_size,
         shuffle=shuffle,
-        num_workers=args.num_workers,
+        num_workers=workers,
         worker_init_fn=seed_worker,
         generator=generator,
+        persistent_workers=(workers > 0),
+        pin_memory=True,
     )
 
 
@@ -162,7 +166,7 @@ def predict(model, dataloader, device):
     model.eval()
     all_labels, all_probs_pos = [], []
     for images, labels in dataloader:
-        logits = model(images.to(device))
+        logits = model(images.to(device, non_blocking=True))
         probs = torch.softmax(logits, dim=1)[:, 1]
         all_probs_pos.extend(probs.cpu().numpy().tolist())
         all_labels.extend(labels.numpy().tolist())
@@ -246,7 +250,7 @@ def run_once(args, unified, seed: int) -> dict:
     )
 
     train_loader = make_loader(train_df, train_transform, args, shuffle=True, seed=seed)
-    val_loader = make_loader(val_df, eval_transform, args, shuffle=False, seed=seed)
+    val_loader = make_loader(val_df, eval_transform, args, shuffle=False, seed=seed, num_workers=0)
 
     # Counteract the normal:glaucoma imbalance in the pooled training set, so the loss
     # is not minimised simply by predicting the majority class. This weights by LABEL
@@ -263,6 +267,8 @@ def run_once(args, unified, seed: int) -> dict:
 
     model = build_model(dropout=args.dropout).to(device)
     criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+
+    scaler = GradScaler("cuda")
     # AdamW rather than Adam(weight_decay=...): Adam folds the L2 term into the gradient,
     # where it is divided by the same adaptive per-parameter scaling as the loss gradient,
     # so it decays large-gradient weights far less than the configured value implies.
@@ -284,12 +290,14 @@ def run_once(args, unified, seed: int) -> dict:
         epoch_labels, epoch_probs = [], []
 
         for images, labels in train_loader:
-            images, labels = images.to(device), labels.to(device)
-            optimizer.zero_grad()
-            logits = model(images)
-            loss = criterion(logits, labels)
-            loss.backward()
-            optimizer.step()
+            images, labels = images.to(device, non_blocking=True), labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with autocast("cuda", dtype=torch.float16):
+                logits = model(images)
+                loss = criterion(logits, labels)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             running_loss += loss.item() * images.size(0)
 
             # Training predictions, taken from the passes we already did. Comparing train
@@ -339,7 +347,7 @@ def run_once(args, unified, seed: int) -> dict:
     # Each training source's own held-out 20% -- these images were never used for
     # training or epoch selection, but came from a source the model DID train on.
     for source, test_df in test_dfs.items():
-        test_loader = make_loader(test_df, eval_transform, args, shuffle=False, seed=seed)
+        test_loader = make_loader(test_df, eval_transform, args, shuffle=False, seed=seed, num_workers=0)
         results["in_domain_test"][source] = compute_metrics(*predict(model, test_loader, device))
 
     # The held-out source: 100% of it, completely untouched until this line. This is
@@ -348,7 +356,7 @@ def run_once(args, unified, seed: int) -> dict:
     holdout_df = unified[unified["dataset"] == args.holdout_source]
     if len(holdout_df) == 0:
         raise ValueError(f"No rows found for holdout source '{args.holdout_source}' in this label file")
-    holdout_loader = make_loader(holdout_df, eval_transform, args, shuffle=False, seed=seed)
+    holdout_loader = make_loader(holdout_df, eval_transform, args, shuffle=False, seed=seed, num_workers=0)
     results["holdout"] = compute_metrics(*predict(model, holdout_loader, device))
     results["holdout_source"] = args.holdout_source
 
