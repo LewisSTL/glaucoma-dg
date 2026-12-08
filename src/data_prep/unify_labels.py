@@ -6,6 +6,14 @@ since every public glaucoma dataset ships its labels in a different format:
   - ORIGA:  OrigaList.csv      -> Eye, Filename, ExpCDR, Set, Glaucoma
   - REFUGE: train/val/test/index.json -> {"0": {"ImgName":..., "Label":...}, ...}
 
+IMPORTANT -- we index the *disc-cropped* images, not the full fundus photographs.
+The full images are ~3000x2400, and the optic disc (where every glaucoma sign lives:
+cup-to-disc ratio, neuroretinal rim thinning, RNFL defects) occupies only ~480x480 of
+that, i.e. ~2.5% of the frame. Resizing a full image to 224x224 shrinks the disc to a
+~35x30 pixel smudge with essentially no diagnostic content left, which is why the
+first baseline sat near chance. All three datasets ship pre-cropped, disc-centred
+versions, so we use those as the model input.
+
 Output: data/unified_labels.csv with columns:
   image_path  - path to the image, relative to the project root
   label       - 0 (no glaucoma) / 1 (glaucoma), as an int
@@ -21,14 +29,20 @@ import json
 from pathlib import Path
 
 import pandas as pd
+from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE_DIR = PROJECT_ROOT / "data" / "archive"
 
+# Smallest acceptable crop edge, in pixels. Anything below this is a failed crop,
+# not a usable image (see the filtering note in main()).
+MIN_CROP_PX = 64
+
 
 def load_g1020() -> pd.DataFrame:
     csv_path = ARCHIVE_DIR / "G1020" / "G1020.csv"
-    images_dir = ARCHIVE_DIR / "G1020" / "Images"
+    # G1020 nests its crops one level deeper, under Images_Cropped/img/.
+    images_dir = ARCHIVE_DIR / "G1020" / "Images_Cropped" / "img"
     df = pd.read_csv(csv_path)
     rows = []
     for _, row in df.iterrows():
@@ -43,7 +57,7 @@ def load_g1020() -> pd.DataFrame:
 
 def load_origa() -> pd.DataFrame:
     csv_path = ARCHIVE_DIR / "ORIGA" / "OrigaList.csv"
-    images_dir = ARCHIVE_DIR / "ORIGA" / "Images"
+    images_dir = ARCHIVE_DIR / "ORIGA" / "Images_Cropped"
     df = pd.read_csv(csv_path)
     rows = []
     for _, row in df.iterrows():
@@ -67,7 +81,7 @@ def load_refuge() -> pd.DataFrame:
     rows = []
     for split in ["train", "val"]:
         index_path = ARCHIVE_DIR / "REFUGE" / split / "index.json"
-        images_dir = ARCHIVE_DIR / "REFUGE" / split / "Images"
+        images_dir = ARCHIVE_DIR / "REFUGE" / split / "Images_Cropped"
         with open(index_path) as f:
             index = json.load(f)
         for entry in index.values():
@@ -94,6 +108,25 @@ def main():
         print(f"WARNING: {len(missing)} rows point at files that don't exist, dropping them:")
         print(missing.head(10))
     unified = unified[exists_mask].reset_index(drop=True)
+
+    # A handful of G1020 crops are degenerate (the disc detector that produced them
+    # failed, leaving 1x1 or 3x3 pixel files). Upsampling those to 224x224 feeds the
+    # model pure noise with a confident label attached, so drop them rather than
+    # letting them quietly poison training.
+    def _big_enough(p: str) -> bool:
+        try:
+            with Image.open(PROJECT_ROOT / p) as im:
+                return min(im.size) >= MIN_CROP_PX
+        except Exception:
+            return False
+
+    size_mask = unified["image_path"].apply(_big_enough)
+    too_small = unified[~size_mask]
+    if len(too_small) > 0:
+        print(f"WARNING: {len(too_small)} crops smaller than {MIN_CROP_PX}px (or unreadable), dropping them:")
+        for _, row in too_small.iterrows():
+            print(f"  {row['image_path']} (dataset={row['dataset']}, label={row['label']})")
+    unified = unified[size_mask].reset_index(drop=True)
 
     out_path = PROJECT_ROOT / "data" / "unified_labels.csv"
     unified.to_csv(out_path, index=False)
