@@ -1,32 +1,50 @@
 """
-Baseline for the cross-dataset generalization experiment.
+Leave-one-source-out cross-dataset generalization experiment.
 
-Trains a ResNet18 glaucoma classifier on one dataset, then evaluates that same model,
-with no fine-tuning, on the other datasets. The difference in AUC is the domain-shift
-gap this project sets out to measure.
+Trains a ResNet18 glaucoma classifier on a MIX of several source datasets, then
+evaluates that same model, with no fine-tuning, on one held-out source it never saw
+during training. The gap between how well it does on its training sources' own
+held-out test data, versus the never-seen holdout source, is the generalization gap
+this project measures -- the multi-source analogue of the original single-dataset
+baseline (see git history / results/baseline_ORIGA.json for that version).
 
 Method notes:
 
-  * Inputs are the disc-cropped fundus images indexed by src/data_prep/unify_labels.py.
-    The optic disc occupies only a few percent of a full fundus photograph, so training
-    on uncropped images leaves almost no usable signal after resizing to 224x224.
+  * --image-variant selects which unified label file to train from:
+      disc  -> data/unified_labels.csv       (disc-cropped, data/archive/)
+      full  -> data/unified_labels_full.csv  (full fundus,  data/archive_2/)
+    Full fundus photographs have the optic disc occupying only 2-4% of the frame
+    (measured per-dataset from each one's own disc mask), which is what caused the
+    very first G1020 attempt to fail. Training on "full" revisits that risk on
+    datasets with known-good labels -- it may or may not work, and that is an open
+    question this flag lets you test rather than something assumed either way.
 
-  * The training dataset is split 60/20/20. The best epoch is selected on val; test is
-    evaluated once, at the end. Selecting and reporting on the same split would inflate
-    the in-domain score and so exaggerate the measured gap.
+  * For EACH training source independently: 20% is held out as that source's own
+    in-domain test set (stratified by label), and the remaining 80% is split 75/25
+    into train/val (also stratified by label). Pooling those 75% train slices across
+    all training sources, and the 25% val slices likewise, gives a combined 60/20/20
+    split overall, while guaranteeing every source contributes its own fixed share
+    to train/val regardless of how small it is.
+
+  * The held-out source (--holdout-source) is never touched until final evaluation:
+    100% of it is scored by the finished model, zero-shot.
 
   * AUC is the primary metric because it needs no decision threshold: it measures how
     well the model ranks glaucomatous eyes above normal ones. Accuracy is reported for
-    completeness but is misleading on its own, since these datasets are 74-90% normal
-    and a model that always predicts "normal" scores that high. Balanced accuracy -- the
-    mean of sensitivity and specificity -- is the threshold-dependent metric to read.
+    completeness but is misleading on its own, since these datasets range from 26% to
+    90% normal and a model that always predicts "normal" scores artificially high.
+    Balanced accuracy -- the mean of sensitivity and specificity -- is the
+    threshold-dependent metric to read instead.
 
   * Each configuration is run over several seeds. With only a few hundred validation
     images a single run's AUC is noisy, so results are reported as mean +/- std.
 
 Usage:
-    python src/train_baseline.py --train-dataset ORIGA
-    python src/train_baseline.py --train-dataset REFUGE --seeds 3
+    python src/train_baseline.py --image-variant full \\
+        --train-sources ORIGA REFUGE-train PAPILA --holdout-source DRISHTI-GS --seeds 3
+
+    python src/train_baseline.py --image-variant disc \\
+        --train-sources ORIGA --holdout-source REFUGE --seeds 3
 
 Run from the project root so data/ and checkpoints/ resolve correctly.
 """
@@ -37,6 +55,7 @@ import random
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 from sklearn.metrics import confusion_matrix, roc_auc_score
@@ -173,6 +192,44 @@ def compute_metrics(labels: np.ndarray, probs: np.ndarray) -> dict:
     }
 
 
+def build_splits(unified, train_sources: list, seed: int) -> tuple:
+    """Per-source 80/20 test hold-out, then per-source 75/25 train/val, pooled.
+
+    Each training source is split independently so that a small source (e.g.
+    DRISHTI-GS, 101 images) contributes its own fixed 60/20/20 share regardless of
+    how much bigger the other sources are, rather than a single global split being
+    dominated by whichever source has the most images.
+
+    Returns (pooled_train_df, pooled_val_df, {source: test_df}).
+    """
+    train_parts, val_parts, test_dfs = [], [], {}
+
+    for source in train_sources:
+        source_df = unified[unified["dataset"] == source]
+        if len(source_df) == 0:
+            raise ValueError(f"No rows found for training source '{source}' in this label file")
+
+        train80, test20 = train_test_split(
+            source_df, test_size=0.2, stratify=source_df["label"], random_state=seed
+        )
+        test_dfs[source] = test20
+
+        train_part, val_part = train_test_split(
+            train80, test_size=0.25, stratify=train80["label"], random_state=seed
+        )
+        train_parts.append(train_part)
+        val_parts.append(val_part)
+
+        print(
+            f"  {source:14s}: {len(train_part):4d} train / {len(val_part):4d} val / {len(test20):4d} test "
+            f"(glaucoma: {int(train_part['label'].sum())}/{int(val_part['label'].sum())}/{int(test20['label'].sum())})"
+        )
+
+    train_df = pd.concat(train_parts, ignore_index=True)
+    val_df = pd.concat(val_parts, ignore_index=True)
+    return train_df, val_df, test_dfs
+
+
 def run_once(args, unified, seed: int) -> dict:
     print(f"\n{'=' * 70}\nSEED {seed}\n{'=' * 70}")
     set_seed(seed)
@@ -181,26 +238,22 @@ def run_once(args, unified, seed: int) -> dict:
 
     train_transform, eval_transform = build_transforms()
 
-    source_df = unified[unified["dataset"] == args.train_dataset].copy()
-
-    # Stratified 60/20/20. val drives epoch selection; test is read only at the end.
-    train_df, holdout_df = train_test_split(
-        source_df, test_size=0.4, stratify=source_df["label"], random_state=seed
-    )
-    val_df, test_df = train_test_split(
-        holdout_df, test_size=0.5, stratify=holdout_df["label"], random_state=seed
-    )
+    print(f"Pooling {len(args.train_sources)} training source(s):")
+    train_df, val_df, test_dfs = build_splits(unified, args.train_sources, seed)
     print(
-        f"{args.train_dataset}: {len(train_df)} train / {len(val_df)} val / {len(test_df)} test "
-        f"(glaucoma: {int(train_df['label'].sum())}/{int(val_df['label'].sum())}/{int(test_df['label'].sum())})"
+        f"  POOLED TOTAL: {len(train_df)} train / {len(val_df)} val "
+        f"(glaucoma: {int(train_df['label'].sum())}/{int(val_df['label'].sum())})"
     )
 
     train_loader = make_loader(train_df, train_transform, args, shuffle=True, seed=seed)
     val_loader = make_loader(val_df, eval_transform, args, shuffle=False, seed=seed)
-    test_loader = make_loader(test_df, eval_transform, args, shuffle=False, seed=seed)
 
-    # Counteract the normal:glaucoma imbalance so the loss is not minimised simply by
-    # predicting the majority class.
+    # Counteract the normal:glaucoma imbalance in the pooled training set, so the loss
+    # is not minimised simply by predicting the majority class. This weights by LABEL
+    # only, not by source -- a larger source (e.g. ORIGA, 650 images) still dominates
+    # gradient updates over a smaller one (e.g. DRISHTI-GS, 101 images) regardless of
+    # their class balances. Per-source balanced sampling would fix this but is not
+    # implemented here; worth noting as a limitation when interpreting results.
     class_counts = train_df["label"].value_counts().sort_index()
     class_weights = torch.tensor(
         [1.0 / class_counts.get(0, 1), 1.0 / class_counts.get(1, 1)], dtype=torch.float32
@@ -217,7 +270,8 @@ def run_once(args, unified, seed: int) -> dict:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     CHECKPOINT_DIR.mkdir(exist_ok=True)
-    best_path = CHECKPOINT_DIR / f"resnet18_{args.train_dataset}_seed{seed}.pt"
+    sources_tag = "+".join(args.train_sources)
+    best_path = CHECKPOINT_DIR / f"resnet18_{sources_tag}_seed{seed}.pt"
 
     best_auc = -1.0
     best_epoch = -1
@@ -279,22 +333,32 @@ def run_once(args, unified, seed: int) -> dict:
         "best_epoch": best_epoch,
         "history": history,
         "val": compute_metrics(*predict(model, val_loader, device)),
-        "in_domain_test": compute_metrics(*predict(model, test_loader, device)),
-        "cross_dataset": {},
+        "in_domain_test": {},
     }
 
-    for other in [d for d in unified["dataset"].unique() if d != args.train_dataset]:
-        other_loader = make_loader(
-            unified[unified["dataset"] == other], eval_transform, args, shuffle=False, seed=seed
-        )
-        results["cross_dataset"][other] = compute_metrics(*predict(model, other_loader, device))
+    # Each training source's own held-out 20% -- these images were never used for
+    # training or epoch selection, but came from a source the model DID train on.
+    for source, test_df in test_dfs.items():
+        test_loader = make_loader(test_df, eval_transform, args, shuffle=False, seed=seed)
+        results["in_domain_test"][source] = compute_metrics(*predict(model, test_loader, device))
 
-    # The headline quantity: AUC lost by moving to a dataset the model never trained on.
-    in_domain_auc = results["in_domain_test"]["auc"]
-    results["auc_drop"] = {
-        other: round(in_domain_auc - metrics["auc"], 4)
-        for other, metrics in results["cross_dataset"].items()
-    }
+    # The held-out source: 100% of it, completely untouched until this line. This is
+    # the zero-shot generalization test -- the model has never seen this source's
+    # images, label distribution, or acquisition characteristics in any form.
+    holdout_df = unified[unified["dataset"] == args.holdout_source]
+    if len(holdout_df) == 0:
+        raise ValueError(f"No rows found for holdout source '{args.holdout_source}' in this label file")
+    holdout_loader = make_loader(holdout_df, eval_transform, args, shuffle=False, seed=seed)
+    results["holdout"] = compute_metrics(*predict(model, holdout_loader, device))
+    results["holdout_source"] = args.holdout_source
+
+    # Headline quantity: mean in-domain AUC (across training sources' own test sets)
+    # minus the holdout AUC. This is the multi-source analogue of the single-dataset
+    # auc_drop metric -- there is no longer one "home" dataset, since the model trained
+    # on several, so the in-domain side is averaged across all of them.
+    mean_in_domain_auc = float(np.mean([m["auc"] for m in results["in_domain_test"].values()]))
+    results["mean_in_domain_auc"] = round(mean_in_domain_auc, 4)
+    results["generalization_gap"] = round(mean_in_domain_auc - results["holdout"]["auc"], 4)
 
     return results
 
@@ -312,19 +376,22 @@ def aggregate(per_seed: list, keys: list) -> dict:
 
 
 def summarise(per_seed: list) -> dict:
-    datasets = list(per_seed[0]["cross_dataset"].keys())
+    train_sources = list(per_seed[0]["in_domain_test"].keys())
     return {
-        "in_domain_test": aggregate([s["in_domain_test"] for s in per_seed], METRIC_KEYS),
-        "cross_dataset": {
-            d: aggregate([s["cross_dataset"][d] for s in per_seed], METRIC_KEYS) for d in datasets
+        "in_domain_test": {
+            s: aggregate([seed_result["in_domain_test"][s] for seed_result in per_seed], METRIC_KEYS)
+            for s in train_sources
         },
-        "auc_drop": aggregate([s["auc_drop"] for s in per_seed], datasets),
+        "holdout": aggregate([s["holdout"] for s in per_seed], METRIC_KEYS),
+        "mean_in_domain_auc": aggregate(per_seed, ["mean_in_domain_auc"])["mean_in_domain_auc"],
+        "generalization_gap": aggregate(per_seed, ["generalization_gap"])["generalization_gap"],
     }
 
 
 def print_summary(args, per_seed: list, summary: dict) -> None:
     print(f"\n{'=' * 70}")
-    print(f"SUMMARY: trained on {args.train_dataset}, {len(per_seed)} seed(s), mean +/- std")
+    print(f"SUMMARY: trained on {'+'.join(args.train_sources)}, holdout={args.holdout_source}, "
+          f"{len(per_seed)} seed(s), mean +/- std")
     print("=" * 70)
 
     def fmt(block):
@@ -335,17 +402,29 @@ def print_summary(args, per_seed: list, summary: dict) -> None:
             f"spec {block['specificity']['mean']:.3f}"
         )
 
-    print(f"  In-domain test ({args.train_dataset:6s}) : {fmt(summary['in_domain_test'])}")
-    for other, block in summary["cross_dataset"].items():
-        print(f"  Cross-dataset  ({other:6s}) : {fmt(block)}")
+    print("  In-domain test, per training source (seen during training, held out from it):")
+    for source, block in summary["in_domain_test"].items():
+        print(f"    {source:14s}: {fmt(block)}")
 
-    print("\n  AUC drop (in-domain test -> other dataset):")
-    for other, block in summary["auc_drop"].items():
-        print(f"    {args.train_dataset} -> {other:6s}: {block['mean']:+.3f} +/- {block['std']:.3f}")
+    print(f"\n  Mean in-domain AUC: {summary['mean_in_domain_auc']['mean']:.3f} "
+          f"+/- {summary['mean_in_domain_auc']['std']:.3f}")
+
+    print(f"\n  Holdout ({args.holdout_source}, never seen during training):")
+    print(f"    {fmt(summary['holdout'])}")
+
+    gap = summary["generalization_gap"]
+    print(f"\n  GENERALIZATION GAP (mean in-domain AUC - holdout AUC): "
+          f"{gap['mean']:+.3f} +/- {gap['std']:.3f}")
 
 
 def main(args):
-    unified = load_unified_labels()
+    label_file = "unified_labels.csv" if args.image_variant == "disc" else "unified_labels_full.csv"
+    unified = load_unified_labels(PROJECT_ROOT / "data" / label_file)
+    print(f"Loaded {len(unified)} rows from data/{label_file} (--image-variant {args.image_variant})")
+
+    if args.holdout_source in args.train_sources:
+        raise ValueError("--holdout-source must not also appear in --train-sources")
+
     seeds = [args.seed + i for i in range(args.seeds)]
 
     per_seed = [run_once(args, unified, seed) for seed in seeds]
@@ -353,11 +432,13 @@ def main(args):
     print_summary(args, per_seed, summary)
 
     RESULTS_DIR.mkdir(exist_ok=True)
-    results_path = RESULTS_DIR / f"baseline_{args.train_dataset}.json"
+    sources_tag = "+".join(args.train_sources)
+    results_path = RESULTS_DIR / f"multisource_{sources_tag}_holdout-{args.holdout_source}.json"
     with open(results_path, "w") as f:
         json.dump(
             {
-                "train_dataset": args.train_dataset,
+                "train_sources": args.train_sources,
+                "holdout_source": args.holdout_source,
                 "config": vars(args),
                 "seeds": seeds,
                 "summary": summary,
@@ -371,7 +452,12 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train-dataset", default="ORIGA", choices=["G1020", "ORIGA", "REFUGE"])
+    parser.add_argument("--image-variant", choices=["disc", "full"], default="full",
+                        help="disc = data/unified_labels.csv (archive/); full = data/unified_labels_full.csv (archive_2/)")
+    parser.add_argument("--train-sources", nargs="+", required=True,
+                         help="e.g. --train-sources ORIGA REFUGE-train PAPILA")
+    parser.add_argument("--holdout-source", required=True,
+                         help="e.g. --holdout-source DRISHTI-GS; never touched until final eval")
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-4)

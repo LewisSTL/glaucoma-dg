@@ -6,26 +6,55 @@ since every public glaucoma dataset ships its labels in a different format:
   - ORIGA:  OrigaList.csv      -> Eye, Filename, ExpCDR, Set, Glaucoma
   - REFUGE: train/val/test/index.json -> {"0": {"ImgName":..., "Label":...}, ...}
 
-IMPORTANT -- we index the *disc-cropped* images, not the full fundus photographs.
-The full images are ~3000x2400, and the optic disc (where every glaucoma sign lives:
-cup-to-disc ratio, neuroretinal rim thinning, RNFL defects) occupies only ~480x480 of
-that, i.e. ~2.5% of the frame. Resizing a full image to 224x224 shrinks the disc to a
-~35x30 pixel smudge with essentially no diagnostic content left, which is why the
-first baseline sat near chance. All three datasets ship pre-cropped, disc-centred
-versions, so we use those as the model input.
+IMPORTANT -- this script writes TWO separate output files, for two separate image
+variants, because they come from two separate downloads with different image sets:
 
-Output: data/unified_labels.csv with columns:
+  data/unified_labels.csv       -- disc-CROPPED images, from data/archive/.
+                                    Source datasets: G1020, ORIGA, REFUGE.
+  data/unified_labels_full.csv  -- FULL fundus photographs, from data/archive_2/
+                                    (the SMDG-19 standardized download).
+                                    Source datasets: ORIGA, REFUGE-train, REFUGE-val,
+                                    PAPILA, DRISHTI-GS. G1020 is excluded -- see below.
+
+Why disc crops exist at all: on a full fundus photograph the optic disc (where every
+glaucoma sign lives: cup-to-disc ratio, neuroretinal rim thinning) occupies only
+2-4% of the frame (measured directly from each dataset's own disc mask). Resizing a
+full image to 224x224 shrinks the disc to a ~15x15 pixel smudge. The original archive
+ships pre-cropped, disc-centred versions of G1020/ORIGA/REFUGE, which is what
+unified_labels.csv indexes.
+
+data/archive_2 (SMDG-19) does NOT ship an equivalent pre-made disc crop -- only full
+fundus images plus disc/cup segmentation masks -- so unified_labels_full.csv indexes
+the full images as-is. Training on this file is therefore repeating the same small-disc
+risk that caused the first G1020 failure, on datasets whose labels are known-good this
+time (see audit_cdr.py). Whether that risk actually bites is an open, testable question,
+not a settled one -- that's what src/train_baseline.py's --image-variant flag is for.
+
+G1020 is excluded from BOTH files. audit_cdr.py shows its own labels don't correlate
+with its own segmentation masks (AUC ~0.52 either way it's measured), so it is not a
+usable source dataset regardless of image variant.
+
+REFUGE is split into two dataset values, "REFUGE-train" and "REFUGE-val", because they
+are different cameras: measured mean RGB on the full images is (71,42,20) for the
+"train" half and (113,76,61) for the "val" half, a difference several times larger than
+seen between any other dataset's own internal splits. Treating them as one dataset
+would hide a real acquisition-domain split inside what looks like a single source.
+
+Output columns (same schema for both files):
   image_path  - path to the image, relative to the project root
   label       - 0 (no glaucoma) / 1 (glaucoma), as an int
-  dataset     - "G1020" / "ORIGA" / "REFUGE"
-  split       - dataset's own official split if it has one (REFUGE: train/val/test,
-                ORIGA: A/B), else empty string if the dataset doesn't define one (G1020)
+  dataset     - unified_labels.csv:      "G1020" / "ORIGA" / "REFUGE"
+                unified_labels_full.csv: "ORIGA" / "REFUGE-train" / "REFUGE-val" /
+                                          "PAPILA" / "DRISHTI-GS"
+  split       - dataset's own official split string where one exists, else ""
 
 Run from anywhere:
     python src/data_prep/unify_labels.py
 """
 
+import csv
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -33,6 +62,7 @@ from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE_DIR = PROJECT_ROOT / "data" / "archive"
+ARCHIVE_2_DIR = PROJECT_ROOT / "data" / "archive_2"
 
 # Smallest acceptable crop edge, in pixels. Anything below this is a failed crop,
 # not a usable image (see the filtering note in main()).
@@ -96,12 +126,52 @@ def load_refuge() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main():
-    frames = [load_g1020(), load_origa(), load_refuge()]
+def _smdg_source_tag(name: str) -> str:
+    """Map an SMDG row's "names" value (e.g. "REFUGE1-train-12") to our dataset tag.
+
+    REFUGE splits into "REFUGE-train"/"REFUGE-val" because, per the module docstring,
+    they are measurably different cameras and should not be pooled under one name.
+    """
+    prefix = re.match(r"^([A-Za-z]+)", name).group(1)
+    if prefix == "REFUGE":
+        return "REFUGE-train" if "-train-" in name else "REFUGE-val"
+    return {"ORIGA": "ORIGA", "PAPILA": "PAPILA", "DRISHTI": "DRISHTI-GS"}.get(prefix)
+
+
+def load_smdg_full() -> pd.DataFrame:
+    """Full-fundus images from data/archive_2 (SMDG-19), G1020 excluded.
+
+    The metadata CSV's own path columns (e.g. "fundus") are written as
+    "/full-fundus/NAME.png", but the file actually sits one directory deeper on disk,
+    at "full-fundus/full-fundus/NAME.png" -- same quirk documented and handled in
+    src/data_prep/audit_cdr.py, which this loader deliberately mirrors.
+    """
+    csv_path = ARCHIVE_2_DIR / "metadata - standardized.csv"
+    with open(csv_path, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = []
+        for row in reader:
+            source = _smdg_source_tag(row["names"])
+            if source is None or row["types"] not in ("0", "1"):
+                continue  # G1020, and any row without a clean 0/1 label, excluded
+            folder, fname = row["fundus"].lstrip("/").split("/", 1)
+            image_path = ARCHIVE_2_DIR / folder / folder / fname
+            rows.append({
+                "image_path": str(image_path.relative_to(PROJECT_ROOT)),
+                "label": int(row["types"]),
+                "dataset": source,
+                "split": "",
+            })
+    return pd.DataFrame(rows)
+
+
+def _write_unified(frames: list, out_path: Path, min_px: int = None) -> None:
+    """Shared finalisation: drop missing files, optionally drop undersized images,
+    write the CSV, and print per-dataset counts. Used for both output files so the
+    two variants get identical sanity checks.
+    """
     unified = pd.concat(frames, ignore_index=True)
 
-    # Sanity check: drop any rows whose image file doesn't actually exist, and say so loudly
-    # rather than silently training on broken paths.
     exists_mask = unified["image_path"].apply(lambda p: (PROJECT_ROOT / p).exists())
     missing = unified[~exists_mask]
     if len(missing) > 0:
@@ -109,26 +179,26 @@ def main():
         print(missing.head(10))
     unified = unified[exists_mask].reset_index(drop=True)
 
-    # A handful of G1020 crops are degenerate (the disc detector that produced them
-    # failed, leaving 1x1 or 3x3 pixel files). Upsampling those to 224x224 feeds the
-    # model pure noise with a confident label attached, so drop them rather than
-    # letting them quietly poison training.
-    def _big_enough(p: str) -> bool:
-        try:
-            with Image.open(PROJECT_ROOT / p) as im:
-                return min(im.size) >= MIN_CROP_PX
-        except Exception:
-            return False
+    if min_px is not None:
+        # A handful of G1020 crops are degenerate (the disc detector that produced them
+        # failed, leaving 1x1 or 3x3 pixel files). Upsampling those to 224x224 feeds the
+        # model pure noise with a confident label attached, so drop them rather than
+        # letting them quietly poison training. Only relevant to the disc-crop variant.
+        def _big_enough(p: str) -> bool:
+            try:
+                with Image.open(PROJECT_ROOT / p) as im:
+                    return min(im.size) >= min_px
+            except Exception:
+                return False
 
-    size_mask = unified["image_path"].apply(_big_enough)
-    too_small = unified[~size_mask]
-    if len(too_small) > 0:
-        print(f"WARNING: {len(too_small)} crops smaller than {MIN_CROP_PX}px (or unreadable), dropping them:")
-        for _, row in too_small.iterrows():
-            print(f"  {row['image_path']} (dataset={row['dataset']}, label={row['label']})")
-    unified = unified[size_mask].reset_index(drop=True)
+        size_mask = unified["image_path"].apply(_big_enough)
+        too_small = unified[~size_mask]
+        if len(too_small) > 0:
+            print(f"WARNING: {len(too_small)} images smaller than {min_px}px (or unreadable), dropping them:")
+            for _, row in too_small.iterrows():
+                print(f"  {row['image_path']} (dataset={row['dataset']}, label={row['label']})")
+        unified = unified[size_mask].reset_index(drop=True)
 
-    out_path = PROJECT_ROOT / "data" / "unified_labels.csv"
     unified.to_csv(out_path, index=False)
 
     print(f"\nWrote {len(unified)} rows to {out_path}")
@@ -136,6 +206,25 @@ def main():
     print(unified.groupby(["dataset", "label"]).size().unstack(fill_value=0))
     print("\nPer-dataset split breakdown:")
     print(unified.groupby(["dataset", "split"]).size().unstack(fill_value=0))
+
+
+def main():
+    print("=" * 70)
+    print("Disc-cropped variant (data/archive/) -> data/unified_labels.csv")
+    print("=" * 70)
+    _write_unified(
+        [load_g1020(), load_origa(), load_refuge()],
+        PROJECT_ROOT / "data" / "unified_labels.csv",
+        min_px=MIN_CROP_PX,
+    )
+
+    print("\n" + "=" * 70)
+    print("Full-fundus variant (data/archive_2/) -> data/unified_labels_full.csv")
+    print("=" * 70)
+    _write_unified(
+        [load_smdg_full()],
+        PROJECT_ROOT / "data" / "unified_labels_full.csv",
+    )
 
 
 if __name__ == "__main__":
